@@ -2,58 +2,150 @@
 package main
 
 import (
+	"bufio"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 )
 
-var repo = flag.String("repo", ".", "path to the portfolio repo")
-var dir = flag.String("dir", "src/pages/field-notes", "posts folder inside the repo")
+var repo = flag.String("repo", "", "path to your site repo (remembered after the first run)")
+var dir = flag.String("dir", "", "posts folder inside the repo (found automatically)")
 
 type model struct {
-	posts       []string
+	posts       []post
 	cursor      int
 	mode, input string // mode: "", "new", "delete", "publish"
 	status      string
+	busy        bool // a publish is running
+	w, h        int
 }
 
 type done struct{ err error }
 
+type published struct{}
+
 func full(name string) string { return filepath.Join(*repo, *dir, name) }
 
+type post struct {
+	file, title, date string
+	desc, layout      string
+	words             int
+	draft, changed    bool // changed: not committed yet
+}
+
+// field returns a value from a post's front matter.
+func field(text, key string) string {
+	for i, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if i > 0 && line == "---" {
+			break
+		}
+		if v, ok := strings.CutPrefix(line, key+":"); ok {
+			v = strings.TrimSpace(v)
+			if u, err := strconv.Unquote(v); err == nil {
+				return u
+			}
+			return strings.Trim(v, `"'`)
+		}
+	}
+	return ""
+}
+
+// countWords counts the words after the front matter.
+func countWords(text string) int {
+	if parts := strings.SplitN(text, "---", 3); len(parts) == 3 && parts[0] == "" {
+		text = parts[2]
+	}
+	return len(strings.Fields(text))
+}
+
+// load reads the posts, newest first.
 func (m *model) load() {
 	m.posts = nil
+	status, _ := exec.Command("git", "-C", *repo, "status", "--porcelain", "-uall", "--", *dir).Output()
+	changed := map[string]bool{}
+	for _, line := range strings.Split(string(status), "\n") {
+		if len(line) > 3 {
+			changed[filepath.Base(strings.Trim(line[3:], `"`))] = true
+		}
+	}
 	files, _ := filepath.Glob(full("*.md"))
 	for _, f := range files {
-		m.posts = append(m.posts, filepath.Base(f))
+		name := filepath.Base(f)
+		text, _ := os.ReadFile(f)
+		p := post{
+			file:    name,
+			title:   field(string(text), "title"),
+			date:    field(string(text), "date"),
+			desc:    field(string(text), "description"),
+			layout:  field(string(text), "layout"),
+			words:   countWords(string(text)),
+			draft:   strings.HasPrefix(name, "_"),
+			changed: changed[name],
+		}
+		if p.title == "" {
+			p.title = strings.TrimSuffix(strings.TrimPrefix(name, "_"), ".md")
+		}
+		m.posts = append(m.posts, p)
 	}
+	slices.SortStableFunc(m.posts, func(a, b post) int {
+		if a.draft != b.draft {
+			if a.draft {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(b.date, a.date)
+	})
 	m.cursor = max(0, min(m.cursor, len(m.posts)-1))
 }
 
-func edit(path string) tea.Cmd {
-	args := strings.Fields(os.Getenv("EDITOR"))
-	if len(args) == 0 {
-		args = []string{"nano"}
-		if os.PathSeparator == '\\' {
-			args = []string{"notepad"}
+// layout is the one the newest post uses, so new posts look like the rest.
+func (m model) layout() string {
+	for _, p := range m.posts {
+		if p.layout != "" {
+			return p.layout
 		}
 	}
-	c := exec.Command(args[0], append(args[1:], path)...)
+	return "../../layouts/Post.astro"
+}
+
+// selectFile moves the cursor to the named post.
+func (m *model) selectFile(name string) {
+	if i := slices.IndexFunc(m.posts, func(p post) bool { return p.file == name }); i >= 0 {
+		m.cursor = i
+	}
+}
+
+// edit opens a post in VS Code, or Notepad (nano outside Windows) without it.
+func edit(path string) tea.Cmd {
+	editor, err := exec.LookPath("code")
+	if err != nil {
+		editor = "nano"
+		if runtime.GOOS == "windows" {
+			editor = "notepad"
+		}
+	}
+	c := exec.Command(editor, path)
 	return tea.ExecProcess(c, func(err error) tea.Msg { return done{err} })
 }
 
 var unsafeChars = regexp.MustCompile(`[^a-z0-9]+`)
 
 // create writes a new post as a draft (leading underscore).
-func create(title string) (string, error) {
+func create(title, layout string) (string, error) {
 	slug := strings.Trim(unsafeChars.ReplaceAllString(strings.ToLower(title), "-"), "-")
 	if slug == "" {
 		return "", fmt.Errorf("title needs a letter a-z or a number")
@@ -67,8 +159,8 @@ func create(title string) (string, error) {
 		return "", err
 	}
 	defer f.Close()
-	_, err = fmt.Fprintf(f, "---\nlayout: ../../layouts/Post.astro\ntitle: %s\ndate: \"%s\"\ndescription: \"\"\n---\n\n",
-		strconv.Quote(title), time.Now().Format("2006-01-02"))
+	_, err = fmt.Fprintf(f, "---\nlayout: %s\ntitle: %s\ndate: \"%s\"\ndescription: \"\"\n---\n\n",
+		layout, strconv.Quote(title), time.Now().Format("2006-01-02"))
 	return path, err
 }
 
@@ -98,7 +190,7 @@ func publish() tea.Msg {
 			return done{err}
 		}
 		if git("diff", "--cached", "--quiet", "--", spec) != nil {
-			if err := git("commit", "-m", "field notes: update posts", "--", spec); err != nil {
+			if err := git("commit", "-m", filepath.Base(*dir)+": update posts", "--", spec); err != nil {
 				return done{err}
 			}
 		}
@@ -106,15 +198,25 @@ func publish() tea.Msg {
 	if err := git("pull", "--rebase", "--autostash"); err != nil {
 		return done{err}
 	}
-	return done{git("push")}
+	if err := git("push"); err != nil {
+		return done{err}
+	}
+	return published{}
 }
 
 func (m model) Init() tea.Cmd { return nil }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.w, m.h = msg.Width, msg.Height
+	case published:
+		m.busy = false
+		m.status = "Published. Your site updates once your host rebuilds."
+		m.load()
 	case done:
-		m.status = "Done."
+		m.busy = false
+		m.status = ""
 		if msg.err != nil {
 			m.status = msg.err.Error()
 		}
@@ -128,6 +230,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if key == "ctrl+c" {
 			return m, tea.Quit
 		}
+		if m.busy {
+			return m, nil
+		}
 		switch m.mode {
 		case "new":
 			switch key {
@@ -139,12 +244,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			case "enter":
 				m.mode = ""
-				path, err := create(m.input)
+				path, err := create(m.input, m.layout())
 				if err != nil {
 					m.status = err.Error()
 					return m, nil
 				}
 				m.load()
+				m.selectFile(filepath.Base(path))
+				m.status = "Write, save, then come back here."
 				return m, edit(path)
 			default:
 				m.input += msg.Text
@@ -153,7 +260,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "delete":
 			m.mode = ""
 			if key == "y" {
-				if err := os.Remove(full(m.posts[m.cursor])); err != nil {
+				if err := os.Remove(full(m.posts[m.cursor].file)); err != nil {
 					m.status = err.Error()
 				}
 				m.load()
@@ -162,7 +269,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "publish":
 			m.mode = ""
 			if key == "y" {
-				m.status = "Publishing..."
+				m.status, m.busy = "Publishing...", true
 				return m, publish
 			}
 			return m, nil
@@ -182,7 +289,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.mode = "publish"
 		case "e", "enter":
 			if has {
-				return m, edit(full(m.posts[m.cursor]))
+				return m, edit(full(m.posts[m.cursor].file))
 			}
 		case "x":
 			if has {
@@ -190,7 +297,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case "d":
 			if has {
-				old := m.posts[m.cursor]
+				old := m.posts[m.cursor].file
 				name := "_" + old
 				if strings.HasPrefix(old, "_") {
 					name = old[1:]
@@ -201,43 +308,248 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.status = err.Error()
 				}
 				m.load()
+				m.selectFile(name)
 			}
 		}
 	}
 	return m, nil
 }
 
-func (m model) View() tea.View {
-	s := "DRAFT · field notes\n\n"
-	for i, p := range m.posts {
-		mark, state := "  ", "live "
-		if i == m.cursor {
-			mark = "> "
-		}
-		if strings.HasPrefix(p, "_") {
-			state = "draft"
-		}
-		s += fmt.Sprintf("%s%s  %s\n", mark, state, strings.TrimPrefix(p, "_"))
+// The theme is a manuscript: ink for what is live, pencil for drafts and
+// amber lamplight for whatever needs your attention.
+var (
+	bold   = lipgloss.NewStyle().Bold(true)
+	pencil = lipgloss.NewStyle().Foreground(lipgloss.Color("#8c8c8c"))
+	note   = pencil.Italic(true)
+	amber  = lipgloss.NewStyle().Foreground(lipgloss.Color("#d9a860")).Bold(true)
+)
+
+const wordmark = `     _            __ _
+  __| |_ __ __ _ / _| |_
+ / _` + "`" + ` | '__/ _` + "`" + ` | |_| __|
+| (_| | | | (_| |  _| |_
+ \__,_|_|  \__,_|_|  \__|`
+
+// entry is one line of the contents page: title, leader dots and date.
+func (m model) entry(i, width int) string {
+	p := m.posts[i]
+	date := ""
+	if t, err := time.Parse("2006-01-02", p.date); err == nil {
+		date = t.Format("02 Jan 2006")
 	}
+	mark, ink := "   ", lipgloss.NewStyle()
+	if p.draft {
+		ink = note
+	}
+	if i == m.cursor {
+		mark, ink = amber.Render(" ✎ "), amber
+	}
+	change := " "
+	if p.changed {
+		change = amber.Render("*")
+	}
+	title := lipgloss.NewStyle().MaxWidth(width - 20).Render(p.title)
+	dots := max(2, width-lipgloss.Width(title)-len(date)-7)
+	line := mark + ink.Render(title) + change + pencil.Render(strings.Repeat("·", dots)+" "+date)
+	if i != m.cursor {
+		return line
+	}
+	desc := p.desc
+	if desc == "" {
+		desc = "no description yet"
+	}
+	words := fmt.Sprintf("%d words", p.words)
+	desc = lipgloss.NewStyle().MaxWidth(max(1, width-len(words)-8)).Render(desc)
+	return line + "\n   " + amber.Render("│ ") + note.Render(desc) + pencil.Render("  "+words)
+}
+
+// contents lists drafts and published posts, scrolled to keep the cursor visible.
+func (m model) contents(width, visible int) string {
+	if len(m.posts) == 0 {
+		return note.Render("   The page is blank. Press n to start writing.")
+	}
+	start := max(0, m.cursor-visible+1)
+	end := min(len(m.posts), start+visible)
+
+	var rows []string
+	for i := start; i < end; i++ {
+		if i == start || m.posts[i].draft != m.posts[i-1].draft {
+			heading := "PUBLISHED"
+			if m.posts[i].draft {
+				heading = "ON THE DESK"
+			}
+			if i > start {
+				rows = append(rows, "")
+			}
+			rows = append(rows, "   "+bold.Render(heading), "")
+		}
+		if i > start && m.posts[i].draft == m.posts[i-1].draft {
+			rows = append(rows, "") // space between titles
+		}
+		rows = append(rows, m.entry(i, width))
+	}
+	if len(m.posts) > visible {
+		rows = append(rows, "", pencil.Render(fmt.Sprintf("   ↑ %d more   ↓ %d more", start, len(m.posts)-end)))
+	}
+	return strings.Join(rows, "\n")
+}
+
+func keys(pairs ...string) string {
+	var out []string
+	for i := 0; i < len(pairs); i += 2 {
+		out = append(out, amber.Render(pairs[i])+" "+pencil.Render(pairs[i+1]))
+	}
+	return strings.Join(out, pencil.Render("   "))
+}
+
+func (m model) View() tea.View {
+	width := 68
+	if m.w > 0 {
+		width = max(24, min(width, m.w-4))
+	}
+	centre := lipgloss.NewStyle().Width(width).Align(lipgloss.Center)
+
+	head := amber.Render("D  R  A  F  T")
+	if m.h == 0 || m.h >= 28 {
+		head = bold.Render(wordmark)
+	}
+	section := strings.NewReplacer("-", " ", "_", " ").Replace(filepath.Base(*dir))
+	stroke := amber.Render(strings.Repeat("━", 26) + "╸✎")
+
+	var foot string
 	switch m.mode {
 	case "new":
-		s += "\nTitle: " + m.input + "_\n"
+		foot = bold.Render("Title: ") + m.input + amber.Render("▏") + "\n\n" + keys("enter", "create", "esc", "cancel")
 	case "delete":
-		s += "\nDelete " + m.posts[m.cursor] + "? (y/n)\n"
+		foot = bold.Render("Tear out “"+m.posts[m.cursor].title+"”?") + "\n\n" + keys("y", "delete", "n", "keep")
 	case "publish":
-		s += "\nCommit and push all post changes? (y/n)\n"
+		foot = bold.Render("Send your changes to print?") + "\n\n" + keys("y", "publish", "n", "cancel")
 	default:
-		s += "\nn new  e edit  d draft/live  x delete  p publish  q quit\n"
+		toggle := "make live"
+		if len(m.posts) > 0 && !m.posts[m.cursor].draft {
+			toggle = "unpublish"
+		}
+		foot = keys("n", "new", "enter", "edit", "d", toggle, "p", "publish", "x", "delete", "q", "quit")
 	}
-	v := tea.NewView(s + m.status + "\n")
+
+	legend := " "
+	if slices.ContainsFunc(m.posts, func(p post) bool { return p.changed }) {
+		legend = amber.Render("*") + note.Render(" not pushed yet")
+	}
+
+	// Show as many titles as fit; each takes two rows.
+	visible := len(m.posts)
+	if m.h > 0 {
+		visible = max(1, (m.h-lipgloss.Height(head)-18)/2)
+	}
+
+	page := strings.Join([]string{
+		centre.Render(lipgloss.JoinVertical(lipgloss.Center, head, stroke, note.Render(section))),
+		"", "",
+		lipgloss.NewStyle().Width(width).Render(m.contents(width, visible)),
+		"",
+		centre.Render(legend),
+		pencil.Render(strings.Repeat("─", width)),
+		centre.Render(foot),
+		centre.Render(note.Render(m.status)),
+	}, "\n")
+	if m.w > 0 && m.h > 0 {
+		page = lipgloss.Place(m.w, m.h, lipgloss.Center, lipgloss.Center, page)
+	}
+	v := tea.NewView(page)
 	v.AltScreen = true
 	return v
 }
 
+// clean turns what someone types or pastes into a usable path.
+func clean(path string) string {
+	path = strings.Trim(strings.TrimSpace(path), `"'`)
+	if rest, ok := strings.CutPrefix(path, "~"); ok {
+		if home, err := os.UserHomeDir(); err == nil {
+			path = home + rest
+		}
+	}
+	// Git Bash writes C:\ as /c/, which Windows programs don't understand.
+	if runtime.GOOS == "windows" && len(path) > 2 && path[0] == '/' && path[2] == '/' {
+		path = path[1:2] + ":" + path[2:]
+	}
+	return path
+}
+
+func isDir(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
+}
+
+// postsDir picks the folder under src/pages that holds the most Markdown.
+func postsDir(site string) string {
+	count := map[string]int{}
+	filepath.WalkDir(filepath.Join(site, "src", "pages"), func(path string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && filepath.Ext(path) == ".md" {
+			if rel, err := filepath.Rel(site, filepath.Dir(path)); err == nil {
+				count[filepath.ToSlash(rel)]++
+			}
+		}
+		return nil
+	})
+	best := ""
+	for folder, n := range count {
+		if n > count[best] || n == count[best] && folder < best {
+			best = folder
+		}
+	}
+	return best
+}
+
+// findRepo sets *repo from -repo, the saved setting, the current folder,
+// or by asking, and saves it so later runs work from anywhere.
+func findRepo() error {
+	config, err := os.UserConfigDir()
+	if err != nil {
+		return err
+	}
+	file := filepath.Join(config, "draft", "repo")
+	saved, _ := os.ReadFile(file)
+	savedRepo, savedDir, _ := strings.Cut(strings.TrimSpace(string(saved)), "\n")
+
+	path := clean(*repo)
+	if path == "" {
+		path = savedRepo
+		if !isDir(path) {
+			path = "."
+			if !isDir(filepath.Join(path, "src", "pages")) {
+				fmt.Print("Path to your site repo: ")
+				line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+				path = clean(line)
+			}
+		}
+	}
+	if path == "" || !isDir(path) {
+		return fmt.Errorf("no folder at %q", path)
+	}
+	if path, err = filepath.Abs(path); err != nil {
+		return err
+	}
+	if *dir == "" && path == savedRepo && isDir(filepath.Join(path, savedDir)) {
+		*dir = savedDir
+	}
+	if *dir == "" {
+		*dir = postsDir(path)
+	}
+	if *dir == "" || !isDir(filepath.Join(path, *dir)) {
+		return fmt.Errorf("no posts found in %s; pass -dir, such as -dir src/pages/blog", path)
+	}
+	*repo = path
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(file, []byte(*repo+"\n"+*dir), 0o600)
+}
+
 func main() {
 	flag.Parse()
-	if info, err := os.Stat(full("")); err != nil || !info.IsDir() {
-		fmt.Fprintln(os.Stderr, "posts folder not found; pass -repo /path/to/portfolio")
+	if err := findRepo(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 	m := model{}
