@@ -30,6 +30,10 @@ type model struct {
 	status      string
 	busy        bool // a publish is running
 	w, h        int
+
+	before, after string // format preview
+	diff          []string
+	offset        int
 }
 
 type done struct{ err error }
@@ -234,6 +238,33 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		switch m.mode {
+		case "format":
+			switch key {
+			case "up", "k":
+				m.offset = max(0, m.offset-1)
+			case "down", "j":
+				m.offset = max(0, min(len(m.diff)-m.rows(), m.offset+1))
+			case "y":
+				m.mode = ""
+				path := full(m.posts[m.cursor].file)
+				now, err := os.ReadFile(path)
+				switch {
+				case err != nil:
+					m.status = err.Error()
+				case string(now) != m.before:
+					m.status = "The post changed since the preview. Press f again."
+				default:
+					if err := os.WriteFile(path, []byte(m.after), 0o644); err != nil {
+						m.status = err.Error()
+					} else {
+						m.status = "Formatted."
+					}
+				}
+				m.load()
+			case "n", "esc":
+				m.mode = ""
+			}
+			return m, nil
 		case "new":
 			switch key {
 			case "esc":
@@ -287,6 +318,21 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.mode, m.input = "new", ""
 		case "p":
 			m.mode = "publish"
+		case "f":
+			if has {
+				text, err := os.ReadFile(full(m.posts[m.cursor].file))
+				if err != nil {
+					m.status = err.Error()
+					return m, nil
+				}
+				m.before, m.after = string(text), format(string(text))
+				m.diff = changes(m.before, m.after)
+				if strings.ReplaceAll(m.before, "\r\n", "\n") == m.after {
+					m.status = "Already tidy."
+				} else {
+					m.mode, m.offset = "format", 0
+				}
+			}
 		case "e", "enter":
 			if has {
 				return m, edit(full(m.posts[m.cursor].file))
@@ -402,7 +448,45 @@ func keys(pairs ...string) string {
 	return strings.Join(out, pencil.Render("   "))
 }
 
+// rows is how many changed lines fit on the preview screen.
+func (m model) rows() int {
+	if m.h == 0 {
+		return 20
+	}
+	return max(3, m.h-8)
+}
+
+// preview shows what formatting would change, before anything is saved.
+func (m model) preview() tea.View {
+	width := 68
+	if m.w > 0 {
+		width = max(24, min(width, m.w-4))
+	}
+	fit := lipgloss.NewStyle().MaxWidth(width)
+	lines := []string{bold.Render("Proofread: " + m.posts[m.cursor].title), ""}
+	end := min(len(m.diff), m.offset+m.rows())
+	for _, line := range m.diff[m.offset:end] {
+		style := pencil
+		if strings.HasPrefix(line, "+") {
+			style = amber
+		}
+		lines = append(lines, fit.Render(style.Render(line)))
+	}
+	lines = append(lines, "", note.Render(fmt.Sprintf("%d changed lines, %d below", len(m.diff), len(m.diff)-end)),
+		keys("y", "save", "n", "cancel", "↑↓", "scroll"))
+	page := lipgloss.NewStyle().Width(width).Render(strings.Join(lines, "\n"))
+	if m.w > 0 && m.h > 0 {
+		page = lipgloss.Place(m.w, m.h, lipgloss.Center, lipgloss.Center, page)
+	}
+	v := tea.NewView(page)
+	v.AltScreen = true
+	return v
+}
+
 func (m model) View() tea.View {
+	if m.mode == "format" {
+		return m.preview()
+	}
 	width := 68
 	if m.w > 0 {
 		width = max(24, min(width, m.w-4))
@@ -429,7 +513,7 @@ func (m model) View() tea.View {
 		if len(m.posts) > 0 && !m.posts[m.cursor].draft {
 			toggle = "unpublish"
 		}
-		foot = keys("n", "new", "enter", "edit", "d", toggle, "p", "publish", "x", "delete", "q", "quit")
+		foot = keys("n", "new", "enter", "edit", "d", toggle, "f", "format", "p", "publish", "x", "delete", "q", "quit")
 	}
 
 	legend := " "

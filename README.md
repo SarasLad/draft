@@ -1,6 +1,6 @@
 # draft
 
-A small terminal tool for writing and publishing the Markdown posts of an Astro site.
+A small terminal tool for writing and publishing the Markdown posts of any site.
 
 ## Install
 
@@ -17,6 +17,7 @@ Then run `draft` from any terminal. The first time, it asks where your site repo
 | n | new post (starts as a draft) |
 | e / Enter | edit in VS Code (Notepad on Windows, nano elsewhere, if VS Code is missing) |
 | d | switch between draft and live |
+| f | tidy the Markdown, with a preview before saving |
 | x, then y | delete |
 | p, then y | commit, pull and push |
 | q | quit |
