@@ -2,7 +2,9 @@
 
 A small terminal tool for writing and publishing the Markdown posts of any site.
 
-![Screenshot](assets/draft.png)
+<p align="center">
+  <img src="assets/demo.png" width="800" alt="Project screenshot">
+</p>
 
 ## Install
 
