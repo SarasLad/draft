@@ -2,6 +2,8 @@
 
 A small terminal tool for writing and publishing the Markdown posts of any site.
 
+![Screenshot](assets/draft.png)
+
 ## Install
 
 Needs Go and Git. From this folder:
