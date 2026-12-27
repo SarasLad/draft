@@ -3,7 +3,7 @@
 A small terminal tool for writing and publishing the Markdown posts of any site.
 
 <p align="center">
-  <img src="assets/demo.png" width="800" alt="Project screenshot">
+  <img src="assets/draft.png" width="800" alt="Project screenshot">
 </p>
 
 ## Install
