@@ -1,4 +1,4 @@
-module draft
+module github.com/SarasLad/draft
 
 go 1.27.4
 
