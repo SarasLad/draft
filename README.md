@@ -1,6 +1,6 @@
 # draft
 
-A small terminal tool for writing and publishing the Markdown posts of any site.
+A small terminal tool for writing and publishing the Markdown posts of an Astro site.
 
 <p align="center">
   <img src="assets/draft.png" width="800" alt="Project screenshot">
@@ -12,7 +12,7 @@ Needs Go and Git. From this folder:
 
     go install .
 
-Then run `draft` from any terminal. The first time, it asks where your site repo is and remembers the answer. To change it later, run `draft -repo /path/to/site`.
+Then run `draft` from any terminal. The first time, it asks for your site, as a folder or a Git URL, and remembers it. With a URL, `draft` clones the site into its settings folder for you. Press `r` to switch.
 
 ## Keys
 
@@ -24,6 +24,7 @@ Then run `draft` from any terminal. The first time, it asks where your site repo
 | f | tidy the Markdown, with a preview before saving |
 | x, then y | delete |
 | p, then y | commit, pull and push |
+| r | switch sites: enter a folder or Git URL |
 | q | quit |
 
 ## What it expects

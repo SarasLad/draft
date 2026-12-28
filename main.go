@@ -40,6 +40,11 @@ type done struct{ err error }
 
 type published struct{}
 
+type switched struct {
+	repo, dir string
+	err       error
+}
+
 func full(name string) string { return filepath.Join(*repo, *dir, name) }
 
 type post struct {
@@ -214,6 +219,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.w, m.h = msg.Width, msg.Height
+	case switched:
+		m.busy = false
+		if msg.err != nil {
+			m.status = msg.err.Error()
+			return m, nil
+		}
+		*repo, *dir = msg.repo, msg.dir
+		m.cursor, m.status = 0, "Now writing in "+msg.repo
+		m.load()
 	case published:
 		m.busy = false
 		m.status = "Published. Your site updates once your host rebuilds."
@@ -226,7 +240,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.load()
 	case tea.PasteMsg:
-		if m.mode == "new" {
+		if m.mode == "new" || m.mode == "repo" {
 			m.input += msg.Content
 		}
 	case tea.KeyPressMsg:
@@ -238,6 +252,27 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		switch m.mode {
+		case "repo":
+			switch key {
+			case "esc":
+				m.mode = ""
+			case "backspace":
+				if r := []rune(m.input); len(r) > 0 {
+					m.input = string(r[:len(r)-1])
+				}
+			case "enter":
+				m.mode = ""
+				if input := m.input; strings.TrimSpace(input) != "" {
+					m.status, m.busy = "Opening...", true
+					return m, func() tea.Msg {
+						path, folder, err := openSite(input, "")
+						return switched{path, folder, err}
+					}
+				}
+			default:
+				m.input += msg.Text
+			}
+			return m, nil
 		case "format":
 			switch key {
 			case "up", "k":
@@ -318,6 +353,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.mode, m.input = "new", ""
 		case "p":
 			m.mode = "publish"
+		case "r":
+			m.mode, m.input = "repo", ""
 		case "f":
 			if has {
 				text, err := os.ReadFile(full(m.posts[m.cursor].file))
@@ -504,6 +541,8 @@ func (m model) View() tea.View {
 	switch m.mode {
 	case "new":
 		foot = bold.Render("Title: ") + m.input + amber.Render("▏") + "\n\n" + keys("enter", "create", "esc", "cancel")
+	case "repo":
+		foot = bold.Render("Folder or Git URL: ") + m.input + amber.Render("▏") + "\n\n" + keys("enter", "open", "esc", "cancel")
 	case "delete":
 		foot = bold.Render("Tear out “"+m.posts[m.cursor].title+"”?") + "\n\n" + keys("y", "delete", "n", "keep")
 	case "publish":
@@ -513,7 +552,7 @@ func (m model) View() tea.View {
 		if len(m.posts) > 0 && !m.posts[m.cursor].draft {
 			toggle = "unpublish"
 		}
-		foot = keys("n", "new", "enter", "edit", "d", toggle, "f", "format", "p", "publish", "x", "delete", "q", "quit")
+		foot = keys("n", "new", "enter", "edit", "d", toggle, "f", "format") + "\n" + keys("p", "publish", "x", "delete", "r", "repo", "q", "quit")
 	}
 
 	legend := " "
@@ -524,7 +563,7 @@ func (m model) View() tea.View {
 	// Show as many titles as fit; each takes two rows.
 	visible := len(m.posts)
 	if m.h > 0 {
-		visible = max(1, (m.h-lipgloss.Height(head)-18)/2)
+		visible = max(1, (m.h-lipgloss.Height(head)-19)/2)
 	}
 
 	page := strings.Join([]string{
@@ -585,49 +624,10 @@ func postsDir(site string) string {
 	return best
 }
 
-// findRepo sets *repo from -repo, the saved setting, the current folder,
-// or by asking, and saves it so later runs work from anywhere.
-func findRepo() error {
-	config, err := os.UserConfigDir()
-	if err != nil {
-		return err
-	}
-	file := filepath.Join(config, "draft", "repo")
-	saved, _ := os.ReadFile(file)
-	savedRepo, savedDir, _ := strings.Cut(strings.TrimSpace(string(saved)), "\n")
-
-	path := clean(*repo)
-	if path == "" {
-		path = savedRepo
-		if !isDir(path) {
-			path = "."
-			if !isDir(filepath.Join(path, "src", "pages")) {
-				fmt.Print("Path to your site repo: ")
-				line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-				path = clean(line)
-			}
-		}
-	}
-	if path == "" || !isDir(path) {
-		return fmt.Errorf("no folder at %q", path)
-	}
-	if path, err = filepath.Abs(path); err != nil {
-		return err
-	}
-	if *dir == "" && path == savedRepo && isDir(filepath.Join(path, savedDir)) {
-		*dir = savedDir
-	}
-	if *dir == "" {
-		*dir = postsDir(path)
-	}
-	if *dir == "" || !isDir(filepath.Join(path, *dir)) {
-		return fmt.Errorf("no posts found in %s; pass -dir, such as -dir src/pages/blog", path)
-	}
-	*repo = path
-	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(file, []byte(*repo+"\n"+*dir), 0o600)
+// ask reads one typed line before the screen starts.
+func ask() string {
+	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	return strings.TrimSpace(line)
 }
 
 func main() {
