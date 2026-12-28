@@ -8,7 +8,11 @@ A small terminal tool for writing and publishing the Markdown posts of an Astro 
 
 ## Install
 
-Needs Go and Git. From this folder:
+Needs Go and Git. No download needed:
+
+    go install github.com/SarasLad/draft@latest
+
+Or, from a cloned copy of this repo:
 
     go install .
 
