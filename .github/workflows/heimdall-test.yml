@@ -8,3 +8,5 @@ jobs:
       - run: echo "testing"
         env:
           DUMMY: ${{ secrets.HEIMDALL_DUMMY }}
+permissions:
+  contents: write
